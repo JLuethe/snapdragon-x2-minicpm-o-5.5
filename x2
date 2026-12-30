@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+rev=0f7114f0cbe46ae487f6befe2ccd38afaff20ff2
+base=https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf/resolve/409762fc4236f3ed9b1e32bbcd68522a6ca4817f
+model=MiniCPM-o-5_5-Q4_K_M.gguf
+engine=${ENGINE:-"$PWD/engine"}
+bin=$engine/build/bin
+if [[ ! -x $bin/llama-omni-server && -x runtime/llama-omni-server ]]; then
+    bin=$PWD/runtime
+    export LD_LIBRARY_PATH="$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+case ${1:-help} in
+ build)
+    if [[ ! -d $engine/.git ]]; then
+        git init "$engine"
+        git -C "$engine" fetch --depth=1 https://github.com/tc-mb/llama.cpp-omni.git "$rev"
+        git -C "$engine" checkout --detach FETCH_HEAD
+    fi
+    [[ $(git -C "$engine" rev-parse HEAD) == "$rev" ]] || exit 1
+    if ! git -C "$engine" apply -R --check "$PWD/arm64.patch" 2>/dev/null; then
+        git -C "$engine" apply "$PWD/arm64.patch"
+    fi
+    cmake -S "$engine" -B "$engine/build" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DGGML_METAL=OFF -DGGML_CCACHE=OFF
+    cmake --build "$engine/build" -j "${JOBS:-10}" --target test-fc-protocol llama-omni-server
+    "$engine/build/bin/test-fc-protocol"
+    ;;
+ probe)
+    curl -fLsS --range 0-16777215 --max-filesize 16777216 "$base/$model" -o header.gguf
+    python3 probe.py "$bin" header.gguf
+    ;;
+ fetch)
+    mkdir -p models
+    cd models
+    while read -r hash file; do
+        mkdir -p "$(dirname "$file")"
+        if [[ ! -e $file ]]; then
+            curl -fL --retry 3 -C - "$base/$file" -o "$file.part"
+            echo "$hash  $file.part" | sha256sum -c -
+            mv "$file.part" "$file"
+        else
+            echo "$hash  $file" | sha256sum -c -
+        fi
+    done < ../SHA256SUMS
+    ;;
+ serve)
+    export OMNI_T2W_DEVICE=cpu OMNI_O5_REQUIRE_PROMPT_CACHE=1
+    exec taskset -c 6-17 "$bin/llama-omni-server" -m "$PWD/models/$model" -ngl 0 -c 8192 -b 512 -ub 256 -t 12 --host 127.0.0.1 --port 19095
+    ;;
+ init)
+    curl -sS --fail-with-body --max-time 300 -H 'Content-Type: application/json' \
+      -d '{"media_type":2,"duplex_mode":true,"use_tts":true,"tts_gpu_layers":0,"token2wav_device":"cpu","fc_mode":false,"output_dir":"./output"}' \
+      http://127.0.0.1:19095/v1/stream/omni_init
+    ;;
+ *) echo 'Usage: ./x2 {build|probe|fetch|serve|init}' ;;
+esac
